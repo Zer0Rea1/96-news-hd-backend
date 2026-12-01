@@ -7,7 +7,7 @@ const settings = { enabled: false, accounts: [], instructions: "", version: 1 };
 import { applicationSchema, designationDetails, roleSchema, paymentSettingsSchema } from "../src/membership";
 const owner = "11111111-1111-4111-8111-111111111111", uid = "22222222-2222-4222-8222-222222222222", id = "33333333-3333-4333-8333-333333333333";
 const role = { id: "44444444-4444-4444-8444-444444444444", name: "رپورٹر", level: "city", fixed_province: null, fee: 4000, version: 1, active: true };
-const input = { role_id: role.id, role_version: 1, name:"Applicant",father_name:"Applicant Father",phone:"03001234567",cnic:"3520212345671",address:"Private address",role:"رپورٹر",province:"Punjab",district:"Lahore",tehsil:"",city:"Lahore" };
+const input = { role_id: role.id, role_version: 1, name:"Applicant",father_name:"Applicant Father",date_of_birth:"1995-05-15",phone:"03001234567",cnic:"3520212345671",address:"Private address",role:"رپورٹر",province:"Punjab",district:"Lahore",tehsil:"",city:"Lahore" };
 let application: any = null, reporter: any = null, rpcError: any = null;
 const calls: any[] = [];
 const db = {
@@ -153,9 +153,9 @@ test("free renewal is owner-only, versioned and requires a reason without arbitr
 
 test("signup form is validated and stored privately before Auth with server fee and no passwords",async()=>{
  function form(details:any=input){const body=new FormData();body.set("details",JSON.stringify(details));body.set("email","NEW@example.test");return body;}
- for(const details of [{...input,father_name:""},{...input,fee:1},{...input,status:"approved"}])expect((await request("/api/membership/signup-form",undefined,form(details))).status).toBe(400);
- const response=await request("/api/membership/signup-form",undefined,form());expect(response.status).toBe(201);const data=await response.json();expect(data.token).toMatch(/^[0-9a-f-]{36}$/);expect(data).not.toHaveProperty("details");expect(data).not.toHaveProperty("photo_path");
- expect(calls.at(-1)).toMatchObject({name:"save_membership_signup_form",args:{p_email:"new@example.test",p_role_id:role.id,p_role_version:1,p_details:{name:"Applicant",phone:"03001234567",father_name:"Applicant Father"}}});
+ for(const details of [{...input,father_name:""},{...input,date_of_birth:"2000-02-30"},{...input,date_of_birth:"2020-01-01"},{...input,fee:1},{...input,status:"approved"}])expect((await request("/api/membership/signup-form",undefined,form(details))).status).toBe(400);
+ const response=await request("/api/membership/signup-form",undefined,form({...input,qualification:"BA"}));expect(response.status).toBe(201);const data=await response.json();expect(data.token).toMatch(/^[0-9a-f-]{36}$/);expect(data).not.toHaveProperty("details");expect(data).not.toHaveProperty("photo_path");
+ expect(calls.at(-1)).toMatchObject({name:"save_membership_signup_form",args:{p_email:"new@example.test",p_role_id:role.id,p_role_version:1,p_details:{name:"Applicant",date_of_birth:"1995-05-15",qualification:"BA",phone:"03001234567",father_name:"Applicant Father"}}});
 });
 test("admin can see an unverified applicant's submitted phone before payment or profile creation",async()=>{
  application={user_id:uid,status:"awaiting_payment",details:{name:"Unverified applicant",phone:"03001234567"}};

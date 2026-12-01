@@ -8,8 +8,17 @@ import { randomUUID } from "node:crypto";
 import { credentialStatus } from "./profiles/domain.js";
 
 const text = (max: number) => z.string().trim().min(1).max(max);
+function validBirthDate(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const [, y, m, d] = match.map(Number);
+  const date = new Date(Date.UTC(y!, m! - 1, d!));
+  const now = new Date();
+  const cutoff = new Date(Date.UTC(now.getUTCFullYear() - 18, now.getUTCMonth(), now.getUTCDate()));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m! - 1 && date.getUTCDate() === d && y! >= 1920 && date <= cutoff;
+}
 export const applicationSchema = z.object({
-  name: text(100), father_name: text(100), phone: z.string().trim().regex(/^\+?[0-9 ()-]{7,25}$/).refine(v => /^\+?\d{7,15}$/.test(v.replace(/[ ()-]/g, ""))),
+  name: text(100), father_name: text(100), date_of_birth: z.string().trim().refine(validBirthDate, "Valid date of birth (18+ years) is required."), qualification: z.string().trim().max(100).optional().default(""), phone: z.string().trim().regex(/^\+?[0-9 ()-]{7,25}$/).refine(v => /^\+?\d{7,15}$/.test(v.replace(/[ ()-]/g, ""))),
   cnic: z.string().trim().regex(/^(?:\d{13}|\d{5}-\d{7}-\d)$/).transform(v => v.replace(/^(\d{5})(\d{7})(\d)$/, "$1-$2-$3")),
   address: text(500), role: text(100), role_id: z.uuid(), role_version: z.number().int().positive(),
   province: z.enum(["Punjab", "Sindh", "Khyber Pakhtunkhwa", "Balochistan", "Azad Kashmir", "Gilgit Baltistan", "Islamabad"]), district: z.string().trim().max(100), tehsil: z.string().trim().max(100), city: z.string().trim().max(100),
