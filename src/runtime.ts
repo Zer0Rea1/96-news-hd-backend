@@ -14,10 +14,11 @@ const keys = ["SUPABASE_URL", "SUPABASE_SECRET_KEY", "OWNER_USER_ID", ...(localO
 const ready = keys.every(key => Boolean(process.env[key])) && z.uuid().safeParse(process.env.OWNER_USER_ID).success;
 if (!ready && (process.env.NODE_ENV === "production" || Boolean(process.env.NETLIFY))) throw new Error("Missing or invalid API configuration: " + keys.filter(key => !process.env[key]).join(", "));
 let services: Services | undefined;
+const nfcAuth = process.env.ADMIN_NFC_AUTH !== "false";
 if (ready) {
   const db = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SECRET_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
   if (localOnly) {
-    services = { db, ownerId: process.env.OWNER_USER_ID!, upload: async buffer => {
+    services = { db, ownerId: process.env.OWNER_USER_ID!, nfcAuth, upload: async buffer => {
       const path = `${crypto.randomUUID()}.webp`;
       const { error } = await db.storage.from("local-reporter-portraits").upload(path, buffer, { contentType: "image/webp" });
       if (error) throw error;
@@ -35,7 +36,7 @@ if (ready) {
     });
   }
   const photos = createPhotoManager({ db, cloudName: process.env.CLOUDINARY_CLOUD_NAME!, upload: buffer => uploadImage(buffer, "96news/reporters"), destroy: id => cloudinary.uploader.destroy(id, { invalidate: true }) });
-  services = { db, ownerId: process.env.OWNER_USER_ID!, cloudName: process.env.CLOUDINARY_CLOUD_NAME!, upload: photos.upload, cleanupPhotos: photos.cleanup,
+  services = { db, ownerId: process.env.OWNER_USER_ID!, nfcAuth, cloudName: process.env.CLOUDINARY_CLOUD_NAME!, upload: photos.upload, cleanupPhotos: photos.cleanup,
     // shortcut: news thumbnails are retained after replacement/deletion; add tracked cleanup when storage volume warrants it.
     uploadNews: async buffer => (await uploadImage(buffer, "96news/posts")).url };
   }

@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit";
 import sharp from "sharp";
 import { randomUUID } from "node:crypto";
 import { credentialStatus } from "./profiles/domain.js";
+import { actorFrom, recordActivity } from "./audit.js";
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 function validBirthDate(value: string) {
@@ -73,7 +74,20 @@ export function mountMembership(app: Express, services?: Services) {
     try { res.json(await paymentSettings()); } catch (e) { next(e); }
   });
   app.put("/api/admin/membership/payment-settings", async (req, res, next) => {
-    try { const input = paymentSettingsSchema.parse(req.body); const { data, error } = await db!.rpc("save_membership_payment_settings", { p_actor: res.locals.actor.id, p_input: input }); if (error) throw error; res.json(data); } catch (e) { next(e); }
+    try {
+      const input = paymentSettingsSchema.parse(req.body);
+      const { data, error } = await db!.rpc("save_membership_payment_settings", { p_actor: res.locals.actor.id, p_input: input });
+      if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "payments",
+        action: "updated",
+        targetType: "payment_settings",
+        targetName: "Membership Payment Settings",
+        summary: `Updated payment settings (${input.enabled ? "enabled" : "disabled"}, ${input.accounts.length} accounts)`,
+      });
+      res.json(data);
+    } catch (e) { next(e); }
   });
   app.get("/api/membership/options", async (_req, res, next) => {
     try { const { data, error } = await db!.from("membership_roles").select("*").eq("active", true).order("fee").order("name"); if (error) throw error; const settings = await paymentSettings(); res.json({ paymentsEnabled: settings.enabled, accounts: settings.accounts, instructions: settings.instructions, version: settings.version, currency: "PKR", cardRenewalFee: settings.card_renewal_fee, roles: data }); } catch (e) { next(e); }
@@ -82,10 +96,39 @@ export function mountMembership(app: Express, services?: Services) {
     try { const { data, error } = await db!.from("membership_roles").select("*").order("fee").order("name"); if (error) throw error; res.json({ roles: data }); } catch (e) { next(e); }
   });
   app.post("/api/admin/membership/roles", async (req, res, next) => {
-    try { const input = roleSchema.parse(req.body); const { data, error } = await db!.rpc("save_membership_role", { p_actor: res.locals.actor.id, p_id: null, p_input: input }); if (error) throw error; res.status(201).json(data); } catch (e) { next(e); }
+    try {
+      const input = roleSchema.parse(req.body);
+      const { data, error } = await db!.rpc("save_membership_role", { p_actor: res.locals.actor.id, p_id: null, p_input: input });
+      if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "membership",
+        action: "role_created",
+        targetType: "membership_role",
+        targetId: data?.id ?? null,
+        targetName: input.name,
+        summary: `Created membership role "${input.name}" (PKR ${input.fee})`,
+      });
+      res.status(201).json(data);
+    } catch (e) { next(e); }
   });
   app.put("/api/admin/membership/roles/:id", async (req, res, next) => {
-    try { const input = roleSchema.extend({ version: z.number().int().positive() }).parse(req.body); const { data, error } = await db!.rpc("save_membership_role", { p_actor: res.locals.actor.id, p_id: z.uuid().parse(req.params.id), p_input: input }); if (error) throw error; res.json(data); } catch (e) { next(e); }
+    try {
+      const id = z.uuid().parse(req.params.id);
+      const input = roleSchema.extend({ version: z.number().int().positive() }).parse(req.body);
+      const { data, error } = await db!.rpc("save_membership_role", { p_actor: res.locals.actor.id, p_id: id, p_input: input });
+      if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "membership",
+        action: "role_updated",
+        targetType: "membership_role",
+        targetId: id,
+        targetName: input.name,
+        summary: `Updated membership role "${input.name}" (PKR ${input.fee})`,
+      });
+      res.json(data);
+    } catch (e) { next(e); }
   });
   app.post("/api/membership/signup-form", rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false }), upload.single("photo"), async (req, res, next) => {
     let path: string | undefined;
@@ -266,6 +309,15 @@ export function mountMembership(app: Express, services?: Services) {
       if (id === services!.ownerId) { res.status(403).json({ error: "The owner account cannot be deleted." }); return; }
       const { error } = await db!.auth.admin.deleteUser(id);
       if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "accounts",
+        action: "deleted",
+        targetType: "member_account",
+        targetId: id,
+        targetName: id,
+        summary: `Deleted member account ${id}`,
+      });
       res.status(204).end();
     } catch (e) { next(e); }
   });
@@ -332,14 +384,33 @@ export function mountMembership(app: Express, services?: Services) {
       const input = decisionSchema.parse(req.body);
       const { data, error } = await db!.rpc("review_card_renewal", { p_id: id, p_actor: res.locals.actor.id, p_actor_email: res.locals.actor.email, p_input: input });
       if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "membership",
+        action: input.decision === "approve" ? "card_approved" : "card_rejected",
+        targetType: "application",
+        targetId: id,
+        targetName: data?.details?.name || data?.email || id,
+        summary: `${input.decision === "approve" ? "Approved" : "Rejected"} card renewal for ${data?.details?.name || data?.email || id}`,
+      });
       res.json(data);
     } catch (e) { next(e); }
   });
   app.post("/api/admin/applications/:id/renew", async (req, res, next) => {
     try {
+      const id = z.uuid().parse(req.params.id);
       const input = z.object({ version, reason: text(1000) }).strict().parse(req.body);
-      const { data, error } = await db!.rpc("renew_membership_without_payment", { p_id: z.uuid().parse(req.params.id), p_actor: res.locals.actor.id, p_actor_email: res.locals.actor.email, p_version: input.version, p_reason: input.reason });
+      const { data, error } = await db!.rpc("renew_membership_without_payment", { p_id: id, p_actor: res.locals.actor.id, p_actor_email: res.locals.actor.email, p_version: input.version, p_reason: input.reason });
       if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "membership",
+        action: "free_renewal",
+        targetType: "application",
+        targetId: id,
+        targetName: data?.details?.name || data?.email || id,
+        summary: `Renewed membership without payment for ${data?.details?.name || data?.email || id}: ${input.reason}`,
+      });
       res.json(data);
     } catch (e) { next(e); }
   });
@@ -361,6 +432,15 @@ export function mountMembership(app: Express, services?: Services) {
       }
       const { data, error } = await db!.rpc("review_membership_application", { p_id: id, p_actor: res.locals.actor.id, p_actor_email: res.locals.actor.email, p_input: input, p_photo_url: photoUrl });
       if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "membership",
+        action: input.decision === "approve" ? "application_approved" : "application_rejected",
+        targetType: "application",
+        targetId: id,
+        targetName: data?.details?.name || data?.email || id,
+        summary: `${input.decision === "approve" ? "Approved" : "Rejected"} membership application for ${data?.details?.name || data?.email || id}`,
+      });
       res.json(data);
     } catch (e) { next(e); }
   });

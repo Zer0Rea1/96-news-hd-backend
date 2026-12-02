@@ -2,6 +2,7 @@ import type { Express, Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Services } from "./app.js";
+import { actorFrom, recordActivity } from "./audit.js";
 import { cleanArticle, feedSchema, isNewsImage, postSchema, postSlug, postUpdateSchema, slugText, tagRenameSchema, tagSchema } from "./news-domain.js";
 
 const reference = z.string().min(1).max(200);
@@ -66,7 +67,6 @@ export function mountNews(app: Express, services?: Services) {
       res.json({ tag });
     } catch (error) { next(error); }
   });
-  app.get("/api/admin/session", (_req, res) => res.json({ owner: true, user: { id: res.locals.actor.id } }));
   app.get("/api/admin/news/posts", async (req, res, next) => {
     try { res.json(await feed(req.query, true)); } catch (error) { next(error); }
   });
@@ -98,6 +98,19 @@ export function mountNews(app: Express, services?: Services) {
     });
     if (error) throw error;
     if (!data) { res.status(404).json({ error: "Post not found." }); return; }
+    const changed = action === "update" && previous
+      ? (["title", "thumbnailImage", "status", "tags"] as const).filter(k => JSON.stringify(parsed[k]) !== JSON.stringify(previous[k]))
+      : [];
+    await recordActivity(db!, {
+      actor: actorFrom(req, res, services!.ownerId, "owner"),
+      category: "news",
+      action: action === "create" ? "created" : "updated",
+      targetType: "news_post",
+      targetId: data.id ?? id,
+      targetName: parsed.title,
+      changedFields: [...changed],
+      summary: `${action === "create" ? "Created" : "Updated"} ${parsed.status} news post "${parsed.title}"`,
+    });
     res.status(action === "create" ? 201 : 200).json({ post: data });
   }
   app.post("/api/admin/news/posts", async (req, res, next) => { try { await save("create", req, res); } catch (error) { next(error); } });
@@ -112,6 +125,15 @@ export function mountNews(app: Express, services?: Services) {
       if (!post) { res.status(404).json({ error: "Post not found." }); return; }
       const { error } = await db!.rpc("mutate_news_post", { p_action: "delete", p_id: post.id, p_actor_id: res.locals.actor.id, p_input: {}, p_expected_version: version });
       if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "news",
+        action: "deleted",
+        targetType: "news_post",
+        targetId: post.id,
+        targetName: post.title,
+        summary: `Deleted news post "${post.title}"`,
+      });
       res.status(204).end();
     } catch (error) { next(error); }
   });
@@ -122,6 +144,15 @@ export function mountNews(app: Express, services?: Services) {
       if (!slug) { res.status(400).json({ error: "Enter a label containing letters or numbers." }); return; }
       const { data, error } = await db!.from("news_tags").insert({ name: input.name, slug }).select("id,name,slug,legacy_category").single();
       if (error) throw error;
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "tags",
+        action: "created",
+        targetType: "news_tag",
+        targetId: data.id,
+        targetName: data.name,
+        summary: `Created news tag "${data.name}" (${data.slug})`,
+      });
       res.status(201).json({ tag: data });
     } catch (error) { next(error); }
   });
@@ -131,14 +162,32 @@ export function mountNews(app: Express, services?: Services) {
       const { data, error } = await db!.from("news_tags").update(input).eq("id", tagId.parse(req.params.id)).select("id,name,slug,legacy_category").maybeSingle();
       if (error) throw error;
       if (!data) { res.status(404).json({ error: "Label not found." }); return; }
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "tags",
+        action: "updated",
+        targetType: "news_tag",
+        targetId: data.id,
+        targetName: data.name,
+        summary: `Updated news tag "${data.name}"`,
+      });
       res.json({ tag: data });
     } catch (error) { next(error); }
   });
   app.delete("/api/admin/news/tags/:id", async (req, res, next) => {
     try {
-      const { data, error } = await db!.from("news_tags").delete().eq("id", tagId.parse(req.params.id)).is("legacy_category", null).select("id");
+      const { data, error } = await db!.from("news_tags").delete().eq("id", tagId.parse(req.params.id)).is("legacy_category", null).select("id,name");
       if (error) throw error;
       if (!data?.length) { res.status(404).json({ error: "Label not found or reserved for legacy links." }); return; }
+      await recordActivity(db!, {
+        actor: actorFrom(req, res, services!.ownerId, "owner"),
+        category: "tags",
+        action: "deleted",
+        targetType: "news_tag",
+        targetId: data[0]!.id,
+        targetName: data[0]!.name,
+        summary: `Deleted news tag "${data[0]!.name || data[0]!.id}"`,
+      });
       res.status(204).end();
     } catch (error) { next(error); }
   });

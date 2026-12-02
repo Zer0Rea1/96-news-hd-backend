@@ -6,6 +6,8 @@ import helmet from "helmet";
 import cors from "cors";
 import { mountMembership } from "./membership.js";
 import { mountNews } from "./news.js";
+import { authenticateNfcSession, mountProtectedAdminNfc, mountPublicAdminNfc } from "./admin-nfc.js";
+import { ACTIVITY_CATEGORIES, actorFrom, recordActivity } from "./audit.js";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import sharp from "sharp";
@@ -17,6 +19,7 @@ import { contactVcard } from "./profiles/contact.js";
 export interface Services {
   db: SupabaseClient;
   ownerId: string;
+  nfcAuth?: boolean;
   cloudName?: string;
   uploadNews?: (buffer: Buffer) => Promise<string>;
   upload: (buffer: Buffer) => Promise<string>;
@@ -27,10 +30,12 @@ export function createApp(services?: Services) {
   const app = express();
   app.disable("x-powered-by");
   const origins = (process.env.CORS_ORIGINS || "https://96newshd.com,https://www.96newshd.com,https://admin.96newshd.com,https://profile.96newshd.com,https://96newshd-profile.vercel.app,http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:3000").split(",").map(value => value.trim()).filter(Boolean);
+  const devLanOrigin = /^http:\/\/(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.0\.0\.1):(?:3000|5173|5174|5175)$/;
+  const allowDevLan = process.env.NODE_ENV !== "production" && !process.env.VERCEL && !process.env.NETLIFY;
   app.use(cors({ origin(origin, callback) {
-    if (!origin || origins.includes(origin)) callback(null, true);
+    if (!origin || origins.includes(origin) || (allowDevLan && devLanOrigin.test(origin))) callback(null, true);
     else callback(Object.assign(new Error("Origin not allowed"), { status: 403 }));
-  }, credentials: false, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "If-Match"], maxAge: 600 }));
+  }, credentials: false, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "If-Match", "X-Admin-Nfc"], maxAge: 600 }));
   if (process.env.VERCEL || process.env.NETLIFY) app.set("trust proxy", 1);
   app.use(
     helmet({
@@ -70,31 +75,45 @@ export function createApp(services?: Services) {
             "Configure Supabase and Cloudinary in .env, then restart the server.",
         }),
   );
+  const publicNfcLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  mountPublicAdminNfc(app, services, publicNfcLimiter);
   const admin: RequestHandler = async (req, res, next) => {
     const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
-    if (!token) {
-      res.status(401).json({ error: "Sign in to continue." });
-      return;
-    }
     try {
-      const { data, error } = await services!.db.auth.getUser(token);
-      if (error || !data.user) {
-        res
-          .status(401)
-          .json({ error: "Your session has expired. Sign in again." });
+      if (token) {
+        const { data, error } = await services!.db.auth.getUser(token);
+        if (error || !data.user) {
+          res
+            .status(401)
+            .json({ error: "Your session has expired. Sign in again." });
+          return;
+        }
+        if (data.user.id !== services!.ownerId) {
+          res.status(403).json({ error: "Owner access is required." });
+          return;
+        }
+        res.locals.actor = { id: data.user.id, email: data.user.email || data.user.id };
+        next();
         return;
       }
-      if (data.user.id !== services!.ownerId) {
-        res.status(403).json({ error: "Owner access is required." });
+      const nfcActor = await authenticateNfcSession(req, services!);
+      if (nfcActor) {
+        res.locals.actor = nfcActor;
+        next();
         return;
       }
-      res.locals.actor = { id: data.user.id, email: data.user.email || data.user.id };
-      next();
+      res.status(401).json({ error: "Sign in to continue." });
     } catch (error) {
       next(error);
     }
   };
   app.use("/api/admin", admin);
+  mountProtectedAdminNfc(app, services);
   mountNews(app, services);
   mountMembership(app, services);
   async function mutate(action: string, id: string | null, input: unknown, actor: { id: string; email: string }) {
@@ -160,30 +179,71 @@ export function createApp(services?: Services) {
       res.status(503).json({ error: "Photo cleanup is unavailable." });
       return;
     }
-    try { res.json(await services.cleanupPhotos()); }
-    catch (error) { next(error); }
+    try {
+      const result = await services.cleanupPhotos();
+      if (result.deleted > 0 || result.failed > 0) {
+        await recordActivity(services.db, {
+          actor: { id: services.ownerId, email: "cron" },
+          category: "photos",
+          action: "cleanup",
+          targetType: "photo_storage",
+          summary: `Scheduled photo cleanup: ${result.deleted} deleted, ${result.failed} failed`,
+        });
+      }
+      res.json(result);
+    } catch (error) { next(error); }
   });
-  app.post("/api/admin/photos/cleanup", async (_req, res, next) => {
+  app.post("/api/admin/photos/cleanup", async (req, res, next) => {
     if (!services?.cleanupPhotos) {
       res.status(503).json({ error: "Photo cleanup is unavailable." });
       return;
     }
-    try { res.json(await services.cleanupPhotos()); }
-    catch (error) { next(error); }
+    try {
+      const result = await services.cleanupPhotos();
+      await recordActivity(services.db, {
+        actor: actorFrom(req, res, services.ownerId, "owner"),
+        category: "photos",
+        action: "cleanup",
+        targetType: "photo_storage",
+        summary: `Manual photo cleanup: ${result.deleted} deleted, ${result.failed} failed`,
+      });
+      res.json(result);
+    } catch (error) { next(error); }
   });
   app.get("/api/admin/activity", async (req, res, next) => {
     const page = z.coerce.number().int().min(1).max(100000).safeParse(req.query.page ?? 1);
+    const category = z.enum(["all", ...ACTIVITY_CATEGORIES]).safeParse(req.query.category ?? "all");
     if (!page.success) {
       res.status(400).json({ error: "Invalid page." });
       return;
     }
+    if (!category.success) {
+      res.status(400).json({ error: "Invalid activity category." });
+      return;
+    }
     try {
       const start = (page.data - 1) * 50;
-      const { data, error, count } = await services!.db.from("activity_log")
-        .select("*", { count: "exact" })
+      let query = services!.db.from("activity_log").select("*", { count: "exact" });
+      if (category.data !== "all") query = query.eq("category", category.data);
+      const { data, error, count } = await query
         .order("created_at", { ascending: false }).order("id", { ascending: false })
         .range(start, start + 49);
-      if (error) throw error;
+      if (error) {
+        if (error.code === "42703") {
+          if (category.data !== "all" && category.data !== "reporter") {
+            res.json({ activities: [], total: 0 });
+            return;
+          }
+          const fallback = await services!.db.from("activity_log")
+            .select("*", { count: "exact" })
+            .order("created_at", { ascending: false }).order("id", { ascending: false })
+            .range(start, start + 49);
+          if (fallback.error) throw fallback.error;
+          res.json({ activities: fallback.data, total: fallback.count });
+          return;
+        }
+        throw error;
+      }
       res.json({ activities: data, total: count });
     } catch (error) {
       next(error);
@@ -318,9 +378,19 @@ export function createApp(services?: Services) {
         return;
       }
       try {
-        const uploader = req.path === "/api/admin/news/photos" ? services!.uploadNews : services!.upload;
+        const isNews = req.path === "/api/admin/news/photos";
+        const uploader = isNews ? services!.uploadNews : services!.upload;
         if (!uploader) { res.status(503).json({ error: "Image uploads are unavailable." }); return; }
-        res.status(201).json({ url: await uploader(buffer) });
+        const url = await uploader(buffer);
+        await recordActivity(services!.db, {
+          actor: actorFrom(req, res, services!.ownerId, "owner"),
+          category: "photos",
+          action: "uploaded",
+          targetType: isNews ? "news_photo" : "reporter_photo",
+          targetName: req.file.originalname || "photo.webp",
+          summary: `Uploaded ${isNews ? "news thumbnail" : "reporter portrait"}`,
+        });
+        res.status(201).json({ url });
       } catch (error) {
         next(error);
       }
